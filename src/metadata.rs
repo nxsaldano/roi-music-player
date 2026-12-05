@@ -1,0 +1,56 @@
+﻿use std::fs;
+use std::path::Path;
+
+use lofty::picture::PictureType;
+use lofty::prelude::*;
+use lofty::read_from_path;
+
+// File names (without extension) that people commonly use for album art
+const FOLDER_ART_NAMES: [&str; 4] = ["cover", "folder", "front", "album"];
+const IMAGE_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
+
+// Returns the album art of a song as raw image bytes, if there is any.
+// First looks inside the audio file's tags, then for an image in its folder.
+pub fn read_cover(path: &str) -> Option<Vec<u8>> {
+    embedded_cover(path).or_else(|| folder_cover(path))
+}
+
+fn embedded_cover(path: &str) -> Option<Vec<u8>> {
+    let tagged_file = read_from_path(path).ok()?;
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())?;
+
+    // Prefer the picture marked as "front cover", otherwise take the first one
+    let pictures = tag.pictures();
+    let picture = pictures
+        .iter()
+        .find(|p| p.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures.first())?;
+
+    Some(picture.data().to_vec())
+}
+
+fn folder_cover(path: &str) -> Option<Vec<u8>> {
+    let folder = Path::new(path).parent()?;
+    for entry in fs::read_dir(folder).ok()?.flatten() {
+        let file = entry.path();
+        if is_cover_file(&file) {
+            return fs::read(file).ok();
+        }
+    }
+    None
+}
+
+// True for names like "cover.jpg" or "Folder.PNG"
+fn is_cover_file(file: &Path) -> bool {
+    let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(extension) = file.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+
+    FOLDER_ART_NAMES.contains(&stem.to_lowercase().as_str())
+        && IMAGE_EXTENSIONS.contains(&extension.to_lowercase().as_str())
+}
