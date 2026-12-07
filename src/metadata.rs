@@ -9,8 +9,31 @@ use lofty::read_from_path;
 const FOLDER_ART_NAMES: [&str; 4] = ["cover", "folder", "front", "album"];
 const IMAGE_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
 
-// Returns the album art of a song as raw image bytes, if there is any.
-// First looks inside the audio file's tags, then for an image in its folder.
+#[derive(Default)]
+pub struct TrackInfo {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+pub fn read_info(path: &str) -> TrackInfo {
+    let Ok(tagged_file) = read_from_path(path) else {
+        return TrackInfo::default();
+    };
+    let Some(tag) = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())
+    else {
+        return TrackInfo::default();
+    };
+
+    TrackInfo {
+        title: tag.title().map(|t| t.to_string()),
+        artist: tag.artist().map(|a| a.to_string()),
+        album: tag.album().map(|a| a.to_string()),
+    }
+}
+
 pub fn read_cover(path: &str) -> Option<Vec<u8>> {
     embedded_cover(path).or_else(|| folder_cover(path))
 }

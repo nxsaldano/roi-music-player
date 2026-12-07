@@ -4,6 +4,7 @@ mod local_player;
 mod metadata;
 mod music_source;
 mod queue;
+mod scanner;
 
 use app::RoiApp;
 

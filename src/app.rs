@@ -1,13 +1,16 @@
 ﻿use std::sync::Mutex;
 use std::time::Duration;
+use std::collections::HashMap;
 
 use eframe::egui;
 
 use crate::autoplay;
 use crate::local_player::LocalPlayer;
-use crate::metadata;
+use crate::metadata::{self, TrackInfo};
 use crate::music_source::MusicSource;
 use crate::queue::Queue;
+use crate::scanner;
+
 
 pub struct RoiApp {
     source: Box<dyn MusicSource>,
@@ -17,6 +20,7 @@ pub struct RoiApp {
     seeking: Option<f32>, // seconds, while the user drags the progress bar
     cover: Option<egui::TextureHandle>,
     cover_path: Option<String>, // the song the current cover belongs to
+    info: HashMap<String, TrackInfo>, // tags of each song, by path
 }
 
 impl RoiApp {
@@ -30,6 +34,7 @@ impl RoiApp {
             seeking: None,
             cover: None,
             cover_path: None,
+            info: HashMap::new(),
         }
     }
 
@@ -45,16 +50,39 @@ impl RoiApp {
 
     fn add_files(&mut self) {
         let Some(files) = rfd::FileDialog::new()
-            .add_filter("Audio", &["mp3", "flac", "wav", "ogg", "m4a"])
+            .add_filter("Audio", &scanner::AUDIO_EXTENSIONS)
             .pick_files()
         else {
             return; // the user cancelled
         };
 
-        let paths: Vec<String> = files
+        let paths = files
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        self.add_paths(paths);
+    }
+
+    fn add_folder(&mut self) {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return; // the user cancelled
+        };
+
+        let paths = scanner::find_songs(&folder);
+        if paths.is_empty() {
+            self.error = "No songs found in that folder".to_string();
+        } else {
+            self.add_paths(paths);
+        }
+    }
+
+    // Puts songs at the end of the queue. If nothing was playing,
+    // the first of them starts.
+    fn add_paths(&mut self, paths: Vec<String>) {
+        // Read the tags of the new songs
+        for path in &paths {
+            self.info.insert(path.clone(), metadata::read_info(path));
+        }
 
         let mut queue = self.queue.lock().unwrap();
         let first_new = queue.len();
@@ -79,6 +107,17 @@ impl RoiApp {
             .and_then(|bytes| decode_cover(&bytes))
             .map(|image| ctx.load_texture("cover", image, egui::TextureOptions::LINEAR));
         self.cover_path = path;
+    }
+
+    fn title(&self, path: &str) -> String {
+        let Some(info) = self.info.get(path) else {
+            return file_name(path).to_string();
+        };
+        match (&info.artist, &info.title) {
+            (Some(artist), Some(title)) => format!("{artist} - {title}"),
+            (None, Some(title)) => title.clone(),
+            _ => file_name(path).to_string(),
+        }
     }
 
     fn play(&mut self) {
@@ -148,14 +187,24 @@ impl eframe::App for RoiApp {
             }
         }
 
-        ui.label(match current {
-            Some(i) => file_name(&tracks[i]),
-            None => "No song loaded",
-        });
+        match current {
+            Some(i) => {
+                ui.label(self.title(&tracks[i]));
+                if let Some(album) = self.info.get(&tracks[i]).and_then(|info| info.album.as_ref()) {
+                    ui.weak(album);
+                }
+            }
+            None => {
+                ui.label("No song loaded");
+            }
+        }
 
         ui.horizontal(|ui| {
             if ui.button("Add files").clicked() {
                 self.add_files();
+            }
+            if ui.button("Add folder").clicked() {
+                self.add_folder();
             }
             if ui.button("Prev").clicked() {
                 let path = self.queue.lock().unwrap().previous();
@@ -221,7 +270,7 @@ impl eframe::App for RoiApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (index, path) in tracks.iter().enumerate() {
                 if ui
-                    .selectable_label(Some(index) == current, file_name(path))
+                    .selectable_label(Some(index) == current, self.title(path))
                     .clicked()
                 {
                     clicked = Some(index);
