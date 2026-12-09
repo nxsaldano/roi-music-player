@@ -1,15 +1,18 @@
 ﻿use std::fs;
 use std::path::Path;
 
+use lofty::config::ParseOptions;
 use lofty::picture::PictureType;
 use lofty::prelude::*;
+use lofty::probe::Probe;
 use lofty::read_from_path;
+use serde::{Deserialize, Serialize};
 
 // File names (without extension) that people commonly use for album art
 const FOLDER_ART_NAMES: [&str; 4] = ["cover", "folder", "front", "album"];
 const IMAGE_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct TrackInfo {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -17,7 +20,10 @@ pub struct TrackInfo {
 }
 
 pub fn read_info(path: &str) -> TrackInfo {
-    let Ok(tagged_file) = read_from_path(path) else {
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false);
+    let Ok(tagged_file) = Probe::open(path).and_then(|probe| probe.options(options).read()) else {
         return TrackInfo::default();
     };
     let Some(tag) = tagged_file

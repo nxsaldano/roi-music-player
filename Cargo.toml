@@ -4,9 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = "0.38.0"
+eframe = { version = "0.38.0", features = ["persistence"] }
 lofty = "0.25"
 rodio = "0.21"
 rfd = "0.18.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 walkdir = "2.5.1"
+serde = { version = "1.0.230", features = ["derive"] }
+
+# Make the libraries (egui, etc.) fast even in debug builds
+[profile.dev.package."*"]
+opt-level = 3
