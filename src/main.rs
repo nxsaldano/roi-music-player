@@ -1,9 +1,11 @@
 mod app;
 mod autoplay;
+mod covers;
 mod library;
 mod local_player;
 mod metadata;
 mod music_source;
+mod palette;
 mod queue;
 mod scanner;
 mod theme;
@@ -23,7 +25,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(RoiApp::new(cc.storage)))
+            Ok(Box::new(RoiApp::new(&cc.egui_ctx, cc.storage)))
         }),
     )
 }

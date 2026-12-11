@@ -8,14 +8,16 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::autoplay;
+use crate::covers::{self, Covers};
 use crate::library::{self, Folder};
 use crate::local_player::LocalPlayer;
 use crate::metadata::{self, TrackInfo};
 use crate::music_source::MusicSource;
+use crate::palette;
 use crate::queue::Queue;
 use crate::scanner;
 use crate::theme;
-use crate::widgets::{self, Icon};
+use crate::widgets::{self, ButtonStyle, Icon};
 
 // Where eframe keeps our saved data
 const SAVE_KEY: &str = "roi_state";
@@ -32,6 +34,73 @@ struct SavedState {
 enum Message {
     Scanned(Vec<String>),    // a folder scan finished: here are its songs
     Tags(String, TrackInfo), // the tags of one song were read
+}
+
+// The blurred cover behind the whole window. When the song changes,
+// the new cover fades in over the old one.
+struct Backdrop {
+    current: Option<egui::TextureHandle>,
+    previous: Option<egui::TextureHandle>,
+    since: f64, // when the change happened
+}
+
+const BACKDROP_FADE_SECONDS: f64 = 0.8;
+
+impl Backdrop {
+    fn set(&mut self, ctx: &egui::Context, texture: Option<egui::TextureHandle>) {
+        self.previous = self.current.take();
+        self.current = texture;
+        self.since = ctx.input(|i| i.time);
+    }
+
+    fn paint(&mut self, ui: &egui::Ui) {
+        let rect = ui.ctx().content_rect();
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, theme::BACKGROUND);
+
+        let now = ui.input(|i| i.time);
+        let progress = ((now - self.since) / BACKDROP_FADE_SECONDS).clamp(0.0, 1.0) as f32;
+
+        // The square picture is zoomed to cover the window (the extra is cropped)
+        let aspect = rect.width() / rect.height();
+        let uv = if aspect >= 1.0 {
+            let margin = (1.0 - 1.0 / aspect) / 2.0;
+            egui::Rect::from_min_max(egui::pos2(0.0, margin), egui::pos2(1.0, 1.0 - margin))
+        } else {
+            let margin = (1.0 - aspect) / 2.0;
+            egui::Rect::from_min_max(egui::pos2(margin, 0.0), egui::pos2(1.0 - margin, 1.0))
+        };
+
+        if let Some(previous) = &self.previous {
+            // If there is no new cover, the old one fades out
+            let alpha = if self.current.is_some() {
+                1.0
+            } else {
+                1.0 - progress
+            };
+            painter.image(
+                previous.id(),
+                rect,
+                uv,
+                egui::Color32::WHITE.gamma_multiply(alpha),
+            );
+        }
+        if let Some(current) = &self.current {
+            painter.image(
+                current.id(),
+                rect,
+                uv,
+                egui::Color32::WHITE.gamma_multiply(progress),
+            );
+        }
+        painter.rect_filled(rect, 0.0, theme::BACKDROP_DIM);
+
+        if progress < 1.0 {
+            ui.ctx().request_repaint();
+        } else {
+            self.previous = None;
+        }
+    }
 }
 
 pub struct RoiApp {
@@ -53,10 +122,14 @@ pub struct RoiApp {
     open_album: Option<String>, // key of the album shown in the middle
     selected_song: Option<String>, // the highlighted song (path)
     paused: bool,               // the user pressed Pause
+    covers: Covers,             // small covers for the grid
+    browse: Vec<String>,        // keys of the groups we went into (empty: the top)
+    backdrop: Backdrop,
+    applied_accent: egui::Color32, // the accent the egui style was last updated with
 }
 
 impl RoiApp {
-    pub fn new(storage: Option<&dyn eframe::Storage>) -> Self {
+    pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let player = LocalPlayer::new().expect("could not open the audio device");
         let (sender, receiver) = mpsc::channel();
 
@@ -91,6 +164,17 @@ impl RoiApp {
             open_album: None,
             selected_song: None,
             paused: false,
+            covers: Covers::new(
+                ctx,
+                eframe::storage_dir("Roi Music Player").map(|dir| dir.join("covers")),
+            ),
+            browse: Vec::new(),
+            backdrop: Backdrop {
+                current: None,
+                previous: None,
+                since: f64::MIN,
+            },
+            applied_accent: theme::DEFAULT_ACCENT,
         }
     }
 
@@ -191,16 +275,32 @@ impl RoiApp {
         }
     }
 
-    // Reloads the cover only when the song changed
+    // Reloads the cover only when the song changed. The cover also gives
+    // the window its blurred background and its accent color.
     fn update_cover(&mut self, ctx: &egui::Context, path: Option<String>) {
         if path == self.cover_path {
             return;
         }
-        self.cover = path
+        let look = path
             .as_deref()
             .and_then(metadata::read_cover)
-            .and_then(|bytes| decode_cover(&bytes))
-            .map(|image| ctx.load_texture("cover", image, egui::TextureOptions::LINEAR));
+            .and_then(|bytes| palette::analyze(&bytes));
+
+        match look {
+            Some(look) => {
+                self.cover =
+                    Some(ctx.load_texture("cover", look.cover, egui::TextureOptions::LINEAR));
+                let backdrop =
+                    ctx.load_texture("backdrop", look.backdrop, egui::TextureOptions::LINEAR);
+                self.backdrop.set(ctx, Some(backdrop));
+                theme::set_accent(ctx, look.accent.unwrap_or(theme::DEFAULT_ACCENT));
+            }
+            None => {
+                self.cover = None;
+                self.backdrop.set(ctx, None);
+                theme::set_accent(ctx, theme::DEFAULT_ACCENT);
+            }
+        }
         self.cover_path = path;
     }
 
@@ -296,6 +396,9 @@ impl RoiApp {
             // ---- Middle: controls and progress ----
             columns[1].vertical(|ui| {
                 ui.horizontal(|ui| {
+                    // Reserve the height of the tallest button first,
+                    // or the small ones sit too high
+                    ui.set_min_height(44.0);
                     // Centered: the three buttons are 32 + 44 + 32 wide, plus gaps
                     let buttons_width = 32.0 + 44.0 + 32.0 + 2.0 * ui.spacing().item_spacing.x;
                     ui.add_space(((ui.available_width() - buttons_width) / 2.0).max(0.0));
@@ -375,10 +478,10 @@ impl RoiApp {
     fn library_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("Add folder").clicked() {
+            if widgets::button(ui, "Add folder", ButtonStyle::Flat).clicked() {
                 self.add_folder();
             }
-            if ui.button("Add files").clicked() {
+            if widgets::button(ui, "Add files", ButtonStyle::Flat).clicked() {
                 self.add_files();
             }
         });
@@ -397,27 +500,134 @@ impl RoiApp {
             )));
         }
 
-        ui.separator();
+        ui.add_space(6.0);
 
         if self.songs.is_empty() {
             ui.label("Add a folder to build your library.");
             return;
         }
 
-        let mut clicked = None;
+        // If the folder we were in disappeared (the library changed), go back to the top
+        if self
+            .browse
+            .last()
+            .is_some_and(|key| self.library.find(key).is_none())
+        {
+            self.browse.clear();
+        }
+        let current = match self.browse.last() {
+            Some(key) => self.library.find(key).unwrap_or(&self.library),
+            None => &self.library,
+        };
+
+        // Where we are, and a way back
+        if !self.browse.is_empty() {
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "< Back", ButtonStyle::Flat).clicked() {
+                    self.browse.pop();
+                }
+                ui.label(egui::RichText::new(&current.name).strong());
+            });
+            ui.add_space(4.0);
+        }
+
+        // What the grid shows: a folder holding only songs is one album;
+        // otherwise its loose songs (if any) and its subfolders
+        struct Entry<'a> {
+            folder: &'a Folder,
+            loose: bool, // "the songs right in this folder"
+        }
+        let mut entries = Vec::new();
+        if current.folders.is_empty() {
+            entries.push(Entry {
+                folder: current,
+                loose: false,
+            });
+        } else {
+            if current.is_album() {
+                entries.push(Entry {
+                    folder: current,
+                    loose: true,
+                });
+            }
+            entries.extend(current.folders.iter().map(|folder| Entry {
+                folder,
+                loose: false,
+            }));
+        }
+
+        // How many tiles fit in a row
+        const MIN_TILE: f32 = 120.0;
+        const GAP: f32 = 12.0;
+        let width = ui.available_width() - 14.0; // room for the scroll bar
+        let columns = (((width + GAP) / (MIN_TILE + GAP)) as usize).max(1);
+        let tile_width = (width - GAP * (columns - 1) as f32) / columns as f32;
+        let rows = entries.len().div_ceil(columns);
+
+        let mut open = None; // an album was clicked
+        let mut enter = None; // a group was clicked
+        let mut play = None; // an album was double clicked
+
+        ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                show_folder(
-                    ui,
-                    &self.library,
-                    self.open_album.as_deref(),
-                    &mut clicked,
-                    true,
-                );
+            .show_rows(ui, tile_width + 40.0, rows, |ui, visible_rows| {
+                for row in visible_rows {
+                    ui.horizontal(|ui| {
+                        for entry in entries.iter().skip(row * columns).take(columns) {
+                            let folder = entry.folder;
+                            let is_album = entry.loose || folder.folders.is_empty();
+                            let art = if is_album {
+                                self.covers.album_art(folder)
+                            } else {
+                                self.covers.group_art(folder)
+                            };
+                            let (title, count) = if entry.loose {
+                                ("Songs in this folder".to_string(), folder.songs.len())
+                            } else {
+                                (folder.name.clone(), folder.song_count())
+                            };
+                            let selected =
+                                is_album && self.open_album.as_deref() == Some(folder.key.as_str());
+
+                            let response = ui
+                                .push_id((&folder.key, entry.loose), |ui| {
+                                    widgets::tile(
+                                        ui,
+                                        tile_width,
+                                        selected,
+                                        &title,
+                                        &format!("{count} songs"),
+                                        |ui, rect| {
+                                            covers::paint(ui, rect, &art);
+                                        },
+                                    )
+                                })
+                                .inner;
+
+                            if response.clicked() {
+                                if is_album {
+                                    open = Some(folder.key.clone());
+                                } else {
+                                    enter = Some(folder.key.clone());
+                                }
+                            }
+                            if is_album && response.double_clicked() {
+                                play = Some(folder.songs.clone());
+                            }
+                        }
+                    });
+                }
             });
-        if clicked.is_some() {
-            self.open_album = clicked;
+
+        if let Some(key) = enter {
+            self.browse.push(key);
+        }
+        if let Some(key) = open {
+            self.open_album = Some(key);
+        }
+        if let Some(songs) = play {
+            self.play_songs(songs, 0);
         }
     }
 
@@ -433,24 +643,27 @@ impl RoiApp {
         };
         let name = folder.name.clone();
         let songs = folder.songs.clone();
+        let art = self.covers.album_art(folder);
 
         ui.add_space(18.0);
-        ui.label(egui::RichText::new(name).size(32.0).strong());
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(format!("{} songs", songs.len())).color(theme::TEXT_MUTED));
-        ui.add_space(8.0);
-        let play_button = egui::Button::new(
-            egui::RichText::new("Play")
-                .color(egui::Color32::BLACK)
-                .strong(),
-        )
-        .fill(theme::ACCENT)
-        .corner_radius(18.0)
-        .min_size(egui::vec2(110.0, 36.0));
-        if ui.add(play_button).clicked() {
-            self.play_songs(songs.clone(), 0);
-        }
-        ui.add_space(12.0);
+        ui.horizontal_top(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(150.0), egui::Sense::hover());
+            covers::paint(ui, rect, &art);
+
+            ui.vertical(|ui| {
+                ui.add_space(30.0);
+                ui.label(egui::RichText::new(name).size(32.0).strong());
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(format!("{} songs", songs.len())).color(theme::TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+                if widgets::button(ui, "Play", ButtonStyle::Accent).clicked() {
+                    self.play_songs(songs.clone(), 0);
+                }
+            });
+        });
+        ui.add_space(14.0);
 
         // Click selects, double click plays
         let mut new_selection = None;
@@ -463,15 +676,10 @@ impl RoiApp {
             .show_rows(ui, row_height, songs.len(), |ui, rows| {
                 for index in rows {
                     let path = &songs[index];
-                    let mut text =
-                        egui::RichText::new(format!("{:>2}.  {}", index + 1, self.song_name(path)));
-                    if Some(path.as_str()) == playing {
-                        // The song that is playing
-                        text = text.strong().color(theme::ACCENT);
-                    }
-
+                    let text = format!("{:>2}.  {}", index + 1, self.song_name(path));
                     let is_selected = self.selected_song.as_ref() == Some(path);
-                    let response = ui.selectable_label(is_selected, text);
+                    let is_playing = Some(path.as_str()) == playing;
+                    let response = widgets::row(ui, &text, is_selected, is_playing);
                     if response.clicked() {
                         new_selection = Some(path.clone());
                     }
@@ -488,61 +696,6 @@ impl RoiApp {
             self.play_songs(songs, index);
         }
     }
-}
-
-// Draws a folder of the library: groups open and close, albums can be clicked
-fn show_folder(
-    ui: &mut egui::Ui,
-    folder: &Folder,
-    open: Option<&str>,
-    clicked: &mut Option<String>,
-    start_open: bool,
-) {
-    let label = format!("{} ({})", folder.name, folder.song_count());
-
-    if folder.folders.is_empty() {
-        // An album: a plain row
-        if ui
-            .selectable_label(open == Some(folder.key.as_str()), label)
-            .clicked()
-        {
-            *clicked = Some(folder.key.clone());
-        }
-        return;
-    }
-
-    egui::CollapsingHeader::new(label)
-        .id_salt(&folder.key)
-        .default_open(start_open)
-        .show(ui, |ui| {
-            if folder.is_album() {
-                // A folder with both songs and subfolders
-                let text = format!("Songs in this folder ({})", folder.songs.len());
-                if ui
-                    .selectable_label(open == Some(folder.key.as_str()), text)
-                    .clicked()
-                {
-                    *clicked = Some(folder.key.clone());
-                }
-            }
-            for child in &folder.folders {
-                show_folder(ui, child, open, clicked, false);
-            }
-        });
-}
-
-// Decodes image bytes and shrinks them to at most 512x512 pixels,
-// so a huge embedded cover doesn't waste memory.
-fn decode_cover(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let image = image::load_from_memory(bytes)
-        .ok()?
-        .thumbnail(512, 512)
-        .to_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        size,
-        image.as_raw(),
-    ))
 }
 
 // 75.4 seconds -> "1:15"
@@ -597,6 +750,20 @@ impl eframe::App for RoiApp {
         let playing = self.queue.lock().unwrap().current_path();
         self.update_cover(ui.ctx(), playing.clone());
 
+        // Small covers: receive the new ones, drop the unused
+        self.covers.update(ui.ctx());
+
+        // The progress bar and selections use egui's own colors: keep them on the accent
+        let accent = theme::accent(ui.ctx());
+        if accent != self.applied_accent {
+            self.applied_accent = accent;
+            let selected = theme::selected(ui.ctx());
+            ui.ctx()
+                .global_style_mut(|style| style.visuals.selection.bg_fill = selected);
+        }
+
+        self.backdrop.paint(ui);
+
         let frame = |fill, margin: i8| {
             egui::Frame::new()
                 .fill(fill)
@@ -604,18 +771,18 @@ impl eframe::App for RoiApp {
         };
 
         egui::Panel::bottom("player_bar")
-            .frame(frame(theme::BAR, 16))
+            .frame(frame(theme::GLASS_BAR, 16))
             .show(ui, |ui| {
                 self.player_bar(ui, playing.as_deref());
             });
         egui::Panel::left("library_panel")
-            .default_size(320.0)
-            .frame(frame(theme::SIDEBAR, 14))
+            .default_size(420.0)
+            .frame(frame(theme::GLASS_SIDEBAR, 14))
             .show(ui, |ui| {
                 self.library_panel(ui);
             });
         egui::CentralPanel::default()
-            .frame(frame(theme::BACKGROUND, 28))
+            .frame(frame(theme::GLASS_MAIN, 28))
             .show(ui, |ui| {
                 self.album_view(ui, playing.as_deref());
             });

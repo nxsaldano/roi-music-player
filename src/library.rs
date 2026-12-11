@@ -1,4 +1,6 @@
-﻿#[derive(Default)]
+﻿// A folder in the music library. It can hold songs (then it is an
+// "album") and/or other folders (then it is a "group", like an artist).
+#[derive(Default)]
 pub struct Folder {
     pub name: String,
     pub key: String, // unique id: the names of all its parent folders
@@ -15,14 +17,37 @@ impl Folder {
         }
     }
 
+    // A folder that directly contains songs
     pub fn is_album(&self) -> bool {
         !self.songs.is_empty()
     }
 
+    // Songs in this folder and everything under it
     pub fn song_count(&self) -> usize {
         self.songs.len() + self.folders.iter().map(|f| f.song_count()).sum::<usize>()
     }
 
+    // The first `count` albums found here or below (depth first):
+    // they give a group its mosaic of covers
+    pub fn sample_albums(&self, count: usize) -> Vec<&Folder> {
+        let mut found = Vec::new();
+        self.collect_albums(count, &mut found);
+        found
+    }
+
+    fn collect_albums<'a>(&'a self, count: usize, found: &mut Vec<&'a Folder>) {
+        if found.len() >= count {
+            return;
+        }
+        if self.is_album() {
+            found.push(self);
+        }
+        for child in &self.folders {
+            child.collect_albums(count, found);
+        }
+    }
+
+    // Looks for the folder with this key, here or anywhere below
     pub fn find(&self, key: &str) -> Option<&Folder> {
         if self.key == key {
             return Some(self);
@@ -117,6 +142,22 @@ mod tests {
         let key = tree.folders[1].folders[0].key.clone();
         assert_eq!(tree.find(&key).unwrap().name, "Eat People");
         assert!(tree.find("/nope").is_none());
+    }
+
+    #[test]
+    fn samples_the_first_albums() {
+        let tree = build(&paths(&[
+            r"D:\M\A\one\1.mp3",
+            r"D:\M\A\two\1.mp3",
+            r"D:\M\B\three\1.mp3",
+        ]));
+        let names: Vec<&str> = tree
+            .sample_albums(2)
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["one", "two"]);
+        assert_eq!(tree.sample_albums(10).len(), 3);
     }
 
     #[test]
