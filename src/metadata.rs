@@ -17,6 +17,8 @@ pub struct TrackInfo {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    #[serde(default)] // libraries saved before this field existed still load
+    pub duration: Option<u32>, // seconds
 }
 
 pub fn read_info(path: &str) -> TrackInfo {
@@ -37,7 +39,16 @@ pub fn read_info(path: &str) -> TrackInfo {
         title: tag.title().map(|t| t.to_string()),
         artist: tag.artist().map(|a| a.to_string()),
         album: tag.album().map(|a| a.to_string()),
+        duration: None, // read later, only for the albums that get opened
     }
+}
+
+// The length of a song in whole seconds (None if it can't be read)
+pub fn read_duration(path: &str) -> Option<u32> {
+    let options = ParseOptions::new().read_tags(false).read_cover_art(false);
+    let tagged_file = Probe::open(path).ok()?.options(options).read().ok()?;
+    let seconds = tagged_file.properties().duration().as_secs() as u32;
+    (seconds > 0).then_some(seconds)
 }
 
 pub fn read_cover(path: &str) -> Option<Vec<u8>> {

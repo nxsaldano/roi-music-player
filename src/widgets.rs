@@ -28,13 +28,7 @@ pub fn toggle_icon_button(ui: &mut Ui, icon: Icon, size: f32, active: bool) -> R
     draw_icon_button(ui, icon, size, false, active)
 }
 
-fn draw_icon_button(
-    ui: &mut Ui,
-    icon: Icon,
-    size: f32,
-    filled: bool,
-    active: bool,
-) -> Response {
+fn draw_icon_button(ui: &mut Ui, icon: Icon, size: f32, filled: bool, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -372,7 +366,10 @@ fn paint_wave(
         }
         for r in [inner, radius] {
             if r > 1.0 {
-                for t in segment_circle_intersections(p, q, origin, r).into_iter().flatten() {
+                for t in segment_circle_intersections(p, q, origin, r)
+                    .into_iter()
+                    .flatten()
+                {
                     let hit = p + (q - p) * t;
                     angles.push((hit - origin).angle().rem_euclid(tau));
                 }
@@ -486,7 +483,8 @@ fn animated_fill(ui: &Ui, id: Id, rect: Rect, active: bool, color: Color32) {
 
 // A row in a list. The selected row's background spreads from the click
 // point, the hover highlight fades in, and the text color changes smoothly.
-pub fn row(ui: &mut Ui, text: &str, selected: bool, highlighted: bool) -> Response {
+// `detail` is a short text kept on the right edge (a song's length).
+pub fn row(ui: &mut Ui, text: &str, detail: &str, selected: bool, highlighted: bool) -> Response {
     let height = ui.spacing().interact_size.y;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
@@ -523,7 +521,25 @@ pub fn row(ui: &mut Ui, text: &str, selected: bool, highlighted: bool) -> Respon
             .animate_bool_with_time(id.with("accent"), highlighted, 0.25);
         let color = theme::TEXT.lerp_to_gamma(theme::accent(ui.ctx()), accent);
         let font = TextStyle::Body.resolve(ui.style());
-        ui.painter().with_clip_rect(rect).text(
+
+        // The detail on the right; the main text is cut before it
+        let detail_galley =
+            ui.painter()
+                .layout_no_wrap(detail.to_string(), font.clone(), theme::TEXT_MUTED);
+        let detail_width = detail_galley.size().x;
+        if !detail.is_empty() {
+            let top_left = Pos2::new(
+                rect.right() - 10.0 - detail_width,
+                rect.center().y - detail_galley.size().y / 2.0,
+            );
+            ui.painter()
+                .galley(top_left, detail_galley, theme::TEXT_MUTED);
+        }
+        let text_area = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right() - detail_width - 20.0, rect.bottom()),
+        );
+        ui.painter().with_clip_rect(text_area).text(
             Pos2::new(rect.left() + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
             text,

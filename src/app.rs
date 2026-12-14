@@ -41,6 +41,7 @@ enum Message {
     Scanned(Vec<String>),         // a folder scan finished: here are its songs
     Rescanned(Vec<String>),       // a full library rescan finished
     Tags(u64, String, TrackInfo), // the tags of one song were read (with generation)
+    Duration(String, u32),        // the length of one song, in seconds
 }
 
 // The blurred cover behind the whole window. When the song changes,
@@ -134,8 +135,12 @@ pub struct RoiApp {
     shuffle: bool,
     repeat: RepeatMode,
     confirm_clear: bool, // waiting for confirmation before clearing library
-    covers: Covers,             // small covers for the grid
-    browse: Vec<String>,        // keys of the groups we went into (empty: the top)
+    filter: String,      // what is typed in the search box
+    focus_search: bool,  // Ctrl+F was pressed: put the cursor in the search box
+    duration_requested: HashSet<String>, // songs whose length is being (or was) read
+    mute_restore: Option<f32>, // the volume to bring back when un-muting (None: not muted)
+    covers: Covers,      // small covers for the grid
+    browse: Vec<String>, // keys of the groups we went into (empty: the top)
     backdrop: Backdrop,
     applied_accent: egui::Color32, // the accent the egui style was last updated with
 }
@@ -191,6 +196,10 @@ impl RoiApp {
             shuffle,
             repeat,
             confirm_clear: false,
+            filter: String::new(),
+            focus_search: false,
+            duration_requested: HashSet::new(),
+            mute_restore: None,
             covers: Covers::new(
                 ctx,
                 eframe::storage_dir("Roi Music Player").map(|dir| dir.join("covers")),
@@ -342,8 +351,11 @@ impl RoiApp {
         }
         self.songs.retain(|p| !removed.contains(p));
         self.info.retain(|p, _| !removed.contains(p));
-        self.roots
-            .retain(|root| self.songs.iter().any(|song| scanner::is_under_root(song, root)));
+        self.roots.retain(|root| {
+            self.songs
+                .iter()
+                .any(|song| scanner::is_under_root(song, root))
+        });
 
         let current_removed = self.queue.lock().unwrap().remove_paths(&removed);
         if current_removed {
@@ -356,6 +368,7 @@ impl RoiApp {
         self.songs.clear();
         self.roots.clear();
         self.info.clear();
+        self.duration_requested.clear();
         self.tags_total = 0;
         self.tags_done = 0;
         self.tags_generation += 1;
@@ -491,6 +504,105 @@ impl RoiApp {
         }
         self.source.play();
         self.paused = false;
+    }
+
+    // Reads the length of these songs in the background
+    fn request_durations(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.duration_requested.extend(paths.iter().cloned());
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            for path in paths {
+                if let Some(seconds) = metadata::read_duration(&path) {
+                    if sender.send(Message::Duration(path, seconds)).is_err() {
+                        break; // the window was closed
+                    }
+                }
+            }
+        });
+    }
+
+    // Moves the playback position forward (or back, if negative)
+    fn seek_by(&mut self, seconds: f32) {
+        if self.queue.lock().unwrap().current().is_none() {
+            return;
+        }
+        let mut target = (self.source.position().as_secs_f32() + seconds).max(0.0);
+        if let Some(duration) = self.source.duration() {
+            target = target.min(duration.as_secs_f32());
+        }
+        if let Err(e) = self.source.seek(Duration::from_secs_f32(target)) {
+            self.error = e.to_string();
+        }
+    }
+
+    fn change_volume(&mut self, delta: f32) {
+        self.mute_restore = None;
+        self.volume = (self.volume + delta).clamp(0.0, 1.0);
+        self.source.set_volume(self.volume);
+    }
+
+    fn toggle_mute(&mut self) {
+        match self.mute_restore.take() {
+            Some(before) => self.volume = before,
+            None => {
+                self.mute_restore = Some(self.volume);
+                self.volume = 0.0;
+            }
+        }
+        self.source.set_volume(self.volume);
+    }
+
+    // Keyboard shortcuts. Each key is "consumed" when used, so a button that
+    // still has focus doesn't also react to it.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let pressed =
+            |modifiers: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+
+        if pressed(Modifiers::COMMAND, Key::F) {
+            self.focus_search = true;
+        }
+        // While typing in a text box, the other keys belong to it
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        if pressed(Modifiers::NONE, Key::Space) {
+            let something_loaded = self.queue.lock().unwrap().current().is_some();
+            if something_loaded && !self.paused && !self.source.is_finished() {
+                self.source.pause();
+                self.paused = true;
+            } else {
+                self.play();
+            }
+        }
+        // Ctrl+arrows must be checked before the plain arrows
+        if pressed(Modifiers::COMMAND, Key::ArrowRight) {
+            let path = self.queue.lock().unwrap().next();
+            self.load(path);
+        }
+        if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
+            let path = self.queue.lock().unwrap().previous();
+            self.load(path);
+        }
+        if pressed(Modifiers::NONE, Key::ArrowRight) {
+            self.seek_by(5.0);
+        }
+        if pressed(Modifiers::NONE, Key::ArrowLeft) {
+            self.seek_by(-5.0);
+        }
+        if pressed(Modifiers::NONE, Key::ArrowUp) {
+            self.change_volume(0.05);
+        }
+        if pressed(Modifiers::NONE, Key::ArrowDown) {
+            self.change_volume(-0.05);
+        }
+        if pressed(Modifiers::NONE, Key::M) {
+            self.toggle_mute();
+        }
     }
 
     // ---- The three areas of the window ----
@@ -699,7 +811,8 @@ impl RoiApp {
                             if let Some(target) = self.seeking {
                                 if !response.dragged() {
                                     self.seeking = None;
-                                    if let Err(e) = self.source.seek(Duration::from_secs_f32(target))
+                                    if let Err(e) =
+                                        self.source.seek(Duration::from_secs_f32(target))
                                     {
                                         self.error = e.to_string();
                                     }
@@ -730,6 +843,7 @@ impl RoiApp {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let (_, moved) = widgets::thin_bar(ui, self.volume, 1.0, 110.0, true);
                     if let Some(volume) = moved {
+                        self.mute_restore = None;
                         self.volume = volume;
                         self.source.set_volume(volume);
                     }
@@ -797,6 +911,22 @@ impl RoiApp {
             return;
         }
 
+        // Search box: Ctrl+F jumps here, Esc clears it
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .hint_text("Search albums and artists...  (Ctrl+F)")
+                .desired_width(f32::INFINITY),
+        );
+        if self.focus_search {
+            search.request_focus();
+            self.focus_search = false;
+        }
+        if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.filter.clear();
+            search.surrender_focus();
+        }
+        ui.add_space(6.0);
+
         // If the folder we were in disappeared (the library changed), go back to the top
         if self
             .browse
@@ -805,13 +935,17 @@ impl RoiApp {
         {
             self.browse.clear();
         }
+
+        // Typing in the search box shows the matching albums, wherever they are
+        let query = self.filter.trim().to_string();
+        let searching = !query.is_empty();
         let current = match self.browse.last() {
-            Some(key) => self.library.find(key).unwrap_or(&self.library),
-            None => &self.library,
+            Some(key) if !searching => self.library.find(key).unwrap_or(&self.library),
+            _ => &self.library,
         };
 
         // Where we are, and a way back
-        if !self.browse.is_empty() {
+        if !searching && !self.browse.is_empty() {
             ui.horizontal(|ui| {
                 if widgets::button(ui, "< Back", ButtonStyle::Flat).clicked() {
                     self.browse.pop();
@@ -825,24 +959,40 @@ impl RoiApp {
         // otherwise its loose songs (if any) and its subfolders
         struct Entry<'a> {
             folder: &'a Folder,
-            loose: bool, // "the songs right in this folder"
+            loose: bool,     // "the songs right in this folder"
+            parent: &'a str, // search results show the folder they were found in
         }
         let mut entries = Vec::new();
-        if current.folders.is_empty() {
+        if searching {
+            for (folder, parent) in self.library.search(&query) {
+                entries.push(Entry {
+                    folder,
+                    loose: false,
+                    parent,
+                });
+            }
+            if entries.is_empty() {
+                ui.label(egui::RichText::new("No matches.").color(theme::TEXT_MUTED));
+                return;
+            }
+        } else if current.folders.is_empty() {
             entries.push(Entry {
                 folder: current,
                 loose: false,
+                parent: "",
             });
         } else {
             if current.is_album() {
                 entries.push(Entry {
                     folder: current,
                     loose: true,
+                    parent: "",
                 });
             }
             entries.extend(current.folders.iter().map(|folder| Entry {
                 folder,
                 loose: false,
+                parent: "",
             }));
         }
 
@@ -880,6 +1030,11 @@ impl RoiApp {
                             };
                             let selected =
                                 is_album && self.open_album.as_deref() == Some(folder.key.as_str());
+                            let subtitle = if entry.parent.is_empty() {
+                                format!("{count} songs")
+                            } else {
+                                format!("{} - {count} songs", entry.parent)
+                            };
 
                             let response = ui
                                 .push_id((&folder.key, entry.loose), |ui| {
@@ -888,7 +1043,7 @@ impl RoiApp {
                                         tile_width,
                                         selected,
                                         &title,
-                                        &format!("{count} songs"),
+                                        &subtitle,
                                         |ui, rect| {
                                             covers::paint(ui, rect, &art);
                                         },
@@ -984,6 +1139,7 @@ impl RoiApp {
         let mut to_remove = None;
 
         // Only the rows that are visible get drawn
+        let mut missing: Vec<String> = Vec::new(); // visible songs whose length we don't know yet
         let row_height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -993,7 +1149,13 @@ impl RoiApp {
                     let text = format!("{:>2}.  {}", index + 1, self.song_name(path));
                     let is_selected = self.selected_song.as_ref() == Some(path);
                     let is_playing = Some(path.as_str()) == playing;
-                    let response = widgets::row(ui, &text, is_selected, is_playing);
+                    let duration = self.info.get(path).and_then(|info| info.duration);
+                    if duration.is_none() && !self.duration_requested.contains(path) {
+                        missing.push(path.clone());
+                    }
+                    let detail =
+                        duration.map_or(String::new(), |seconds| format_time(seconds as f32));
+                    let response = widgets::row(ui, &text, &detail, is_selected, is_playing);
                     if response.clicked() {
                         new_selection = Some(path.clone());
                     }
@@ -1013,6 +1175,7 @@ impl RoiApp {
                 }
             });
 
+        self.request_durations(missing);
         if new_selection.is_some() {
             self.selected_song = new_selection;
         }
@@ -1057,7 +1220,7 @@ impl eframe::App for RoiApp {
             tracks: self.songs.clone(),
             roots: self.roots.clone(),
             info: self.info.clone(),
-            volume: self.volume,
+            volume: self.mute_restore.unwrap_or(self.volume),
             shuffle: self.shuffle,
             repeat: self.repeat,
         };
@@ -1084,11 +1247,16 @@ impl eframe::App for RoiApp {
                     self.scanning = false;
                     self.apply_rescan(paths);
                 }
+                Message::Duration(path, seconds) => {
+                    self.info.entry(path).or_default().duration = Some(seconds);
+                }
                 Message::Tags(generation, path, info) => {
                     if generation != self.tags_generation {
                         continue;
                     }
-                    self.info.insert(path, info);
+                    // Keep the length if it arrived first
+                    let duration = self.info.get(&path).and_then(|old| old.duration);
+                    self.info.insert(path, TrackInfo { duration, ..info });
                     self.tags_done += 1;
                     if self.tags_done >= self.tags_total {
                         self.tags_done = 0;
@@ -1097,6 +1265,8 @@ impl eframe::App for RoiApp {
                 }
             }
         }
+
+        self.handle_shortcuts(ui.ctx());
 
         let playing = self.queue.lock().unwrap().current_path();
         self.update_cover(ui.ctx(), playing.clone());
@@ -1161,10 +1331,7 @@ mod tests {
             ));
             let mut output = ctx.run_ui(input, |ui| {
                 egui::Panel::bottom("test_bar")
-                    .frame(
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(16, 12)),
-                    )
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)))
                     .show(ui, |ui| {
                         let total_width = ui.available_width();
                         let gap = 16.0;
@@ -1208,8 +1375,14 @@ mod tests {
             });
             output.textures_delta.clear();
 
-            assert!((center_x - width / 2.0).abs() < 1.0, "center_x={center_x}, width={width}");
-            assert!((bar_x - width / 2.0).abs() < 1.0, "bar_x={bar_x}, width={width}");
+            assert!(
+                (center_x - width / 2.0).abs() < 1.0,
+                "center_x={center_x}, width={width}"
+            );
+            assert!(
+                (bar_x - width / 2.0).abs() < 1.0,
+                "bar_x={bar_x}, width={width}"
+            );
         }
     }
 }
