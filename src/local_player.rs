@@ -52,6 +52,11 @@ impl MusicSource for LocalPlayer {
         self.sink.pause();
     }
 
+    fn stop(&self) {
+        self.sink.clear();
+        *self.duration.lock().unwrap() = None;
+    }
+
     fn set_volume(&self, volume: f32) {
         self.sink.set_volume(volume);
     }

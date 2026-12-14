@@ -27,6 +27,15 @@ impl Folder {
         self.songs.len() + self.folders.iter().map(|f| f.song_count()).sum::<usize>()
     }
 
+    // All song paths in this folder and everything under it
+    pub fn all_songs(&self) -> Vec<String> {
+        let mut all = self.songs.clone();
+        for child in &self.folders {
+            all.extend(child.all_songs());
+        }
+        all
+    }
+
     // The first `count` albums found here or below (depth first):
     // they give a group its mosaic of covers
     pub fn sample_albums(&self, count: usize) -> Vec<&Folder> {
@@ -179,5 +188,22 @@ mod tests {
     fn no_songs_gives_an_empty_tree() {
         let tree = build(&[]);
         assert_eq!(tree.song_count(), 0);
+    }
+
+    #[test]
+    fn collects_all_songs_under_a_folder() {
+        let tree = build(&paths(&[
+            r"D:\Music\Artist\One\1.mp3",
+            r"D:\Music\Artist\Two\2.mp3",
+            r"D:\Music\Other\3.mp3",
+        ]));
+        let artist = tree.folders.iter().find(|f| f.name == "Artist").unwrap();
+        assert_eq!(
+            artist.all_songs(),
+            vec![
+                r"D:\Music\Artist\One\1.mp3",
+                r"D:\Music\Artist\Two\2.mp3",
+            ]
+        );
     }
 }

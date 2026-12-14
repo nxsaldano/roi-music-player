@@ -182,6 +182,11 @@ impl Covers {
             _ => Art::Mosaic(textures),
         }
     }
+
+    // Drops all in-memory cover textures (disk cache stays intact)
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
 }
 
 // Cache file names: a stable hash of the album's key

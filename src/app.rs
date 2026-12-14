@@ -14,7 +14,7 @@ use crate::local_player::LocalPlayer;
 use crate::metadata::{self, TrackInfo};
 use crate::music_source::MusicSource;
 use crate::palette;
-use crate::queue::Queue;
+use crate::queue::{Queue, RepeatMode};
 use crate::scanner;
 use crate::theme;
 use crate::widgets::{self, ButtonStyle, Icon};
@@ -26,14 +26,21 @@ const SAVE_KEY: &str = "roi_state";
 #[derive(Serialize, Deserialize)]
 struct SavedState {
     tracks: Vec<String>, // every song in the library
+    #[serde(default)]
+    roots: Vec<String>, // folders added with "Add folder", for rescanning
     info: HashMap<String, TrackInfo>,
     volume: f32,
+    #[serde(default)]
+    shuffle: bool,
+    #[serde(default)]
+    repeat: RepeatMode,
 }
 
 // What the background threads send back to the window
 enum Message {
-    Scanned(Vec<String>),    // a folder scan finished: here are its songs
-    Tags(String, TrackInfo), // the tags of one song were read
+    Scanned(Vec<String>),         // a folder scan finished: here are its songs
+    Rescanned(Vec<String>),       // a full library rescan finished
+    Tags(u64, String, TrackInfo), // the tags of one song were read (with generation)
 }
 
 // The blurred cover behind the whole window. When the song changes,
@@ -117,11 +124,16 @@ pub struct RoiApp {
     scanning: bool,             // a folder is being searched
     tags_total: usize,          // songs whose tags are being read...
     tags_done: usize,           // ...and how many are finished
+    tags_generation: u64,       // bumped on Clear so old tag threads are ignored
     songs: Vec<String>,         // every song in the library
+    roots: Vec<String>,         // watched folders for rescanning
     library: Folder,            // the same songs, as a tree of folders
     open_album: Option<String>, // key of the album shown in the middle
     selected_song: Option<String>, // the highlighted song (path)
     paused: bool,               // the user pressed Pause
+    shuffle: bool,
+    repeat: RepeatMode,
+    confirm_clear: bool, // waiting for confirmation before clearing library
     covers: Covers,             // small covers for the grid
     browse: Vec<String>,        // keys of the groups we went into (empty: the top)
     backdrop: Backdrop,
@@ -139,15 +151,25 @@ impl RoiApp {
         player.set_volume(volume);
 
         let mut songs = Vec::new();
+        let mut roots = Vec::new();
         let mut info = HashMap::new();
+        let mut shuffle = false;
+        let mut repeat = RepeatMode::Off;
         if let Some(saved) = saved {
             songs = saved.tracks;
+            roots = saved.roots;
             info = saved.info;
+            shuffle = saved.shuffle;
+            repeat = saved.repeat;
         }
+
+        let mut initial_queue = Queue::new();
+        initial_queue.set_shuffle(shuffle);
+        initial_queue.set_repeat(repeat);
 
         Self {
             source: Box::new(player),
-            queue: Mutex::new(Queue::new()),
+            queue: Mutex::new(initial_queue),
             error: String::new(),
             volume,
             seeking: None,
@@ -159,11 +181,16 @@ impl RoiApp {
             scanning: false,
             tags_total: 0,
             tags_done: 0,
+            tags_generation: 0,
             library: library::build(&songs),
             songs,
+            roots,
             open_album: None,
             selected_song: None,
             paused: false,
+            shuffle,
+            repeat,
+            confirm_clear: false,
             covers: Covers::new(
                 ctx,
                 eframe::storage_dir("Roi Music Player").map(|dir| dir.join("covers")),
@@ -211,13 +238,42 @@ impl RoiApp {
             return; // the user cancelled
         };
 
+        let root = folder.to_string_lossy().into_owned();
+        let already_tracked = self.roots.iter().any(|existing| {
+            if cfg!(windows) {
+                existing.eq_ignore_ascii_case(&root)
+            } else {
+                existing == &root
+            }
+        });
+        if !already_tracked {
+            self.roots.push(root);
+        }
+
         // Searching a big folder on a slow disk takes a while,
         // so it happens on a background thread
         self.scanning = true;
+        self.confirm_clear = false;
         let sender = self.sender.clone();
         thread::spawn(move || {
             let paths = scanner::find_songs(&folder);
             let _ = sender.send(Message::Scanned(paths));
+        });
+    }
+
+    fn rescan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.confirm_clear = false;
+        self.error.clear();
+        let roots = self.roots.clone();
+        let existing = self.songs.clone();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let paths = scanner::rescan(&roots, &existing);
+            let _ = sender.send(Message::Rescanned(paths));
         });
     }
 
@@ -231,35 +287,137 @@ impl RoiApp {
             return;
         }
 
-        // Read the tags in the background, so the window doesn't freeze.
-        // Songs whose tags we already know (from last time) are skipped.
-        let to_read: Vec<String> = new
+        self.read_missing_tags(&new);
+        self.songs.extend(new);
+        self.rebuild_library();
+    }
+
+    // Reads tags in the background for songs we don't have info for yet.
+    fn read_missing_tags(&mut self, paths: &[String]) {
+        let to_read: Vec<String> = paths
             .iter()
             .filter(|path| !self.info.contains_key(*path))
             .cloned()
             .collect();
+        if to_read.is_empty() {
+            return;
+        }
         self.tags_total += to_read.len();
+        let generation = self.tags_generation;
         let sender = self.sender.clone();
         thread::spawn(move || {
             for path in to_read {
                 let info = metadata::read_info(&path);
-                if sender.send(Message::Tags(path, info)).is_err() {
+                if sender.send(Message::Tags(generation, path, info)).is_err() {
                     break; // the window was closed
                 }
             }
         });
-
-        self.songs.extend(new);
-        self.library = library::build(&self.songs);
     }
 
-    // Replaces what is playing with these songs, starting at `start`
-    fn play_songs(&mut self, songs: Vec<String>, start: usize) {
+    fn apply_rescan(&mut self, paths: Vec<String>) {
+        let valid: HashSet<String> = paths.iter().cloned().collect();
+        let removed: HashSet<String> = self
+            .songs
+            .iter()
+            .filter(|p| !valid.contains(*p))
+            .cloned()
+            .collect();
+
+        let current_removed = self.queue.lock().unwrap().remove_paths(&removed);
+        if current_removed {
+            self.stop_playback();
+        }
+
+        self.info.retain(|path, _| valid.contains(path));
+        self.read_missing_tags(&paths);
+        self.songs = paths;
+        self.rebuild_library();
+    }
+
+    fn remove_songs(&mut self, paths: &[String]) {
+        let removed: HashSet<String> = paths.iter().cloned().collect();
+        if removed.is_empty() {
+            return;
+        }
+        self.songs.retain(|p| !removed.contains(p));
+        self.info.retain(|p, _| !removed.contains(p));
+        self.roots
+            .retain(|root| self.songs.iter().any(|song| scanner::is_under_root(song, root)));
+
+        let current_removed = self.queue.lock().unwrap().remove_paths(&removed);
+        if current_removed {
+            self.stop_playback();
+        }
+        self.rebuild_library();
+    }
+
+    fn clear_library(&mut self) {
+        self.songs.clear();
+        self.roots.clear();
+        self.info.clear();
+        self.tags_total = 0;
+        self.tags_done = 0;
+        self.tags_generation += 1;
+        self.confirm_clear = false;
+        self.stop_playback();
+        self.rebuild_library();
+    }
+
+    fn new_queue(&self) -> Queue {
+        let mut queue = Queue::new();
+        queue.set_shuffle(self.shuffle);
+        queue.set_repeat(self.repeat);
+        queue
+    }
+
+    fn stop_playback(&mut self) {
+        self.source.stop();
+        *self.queue.lock().unwrap() = self.new_queue();
+        self.paused = false;
+        self.seeking = None;
+        self.error.clear();
+    }
+
+    fn rebuild_library(&mut self) {
+        self.library = library::build(&self.songs);
+        if self
+            .open_album
+            .as_ref()
+            .is_some_and(|key| self.library.find(key).is_none())
+        {
+            self.open_album = None;
+        }
+        if self
+            .selected_song
+            .as_ref()
+            .is_some_and(|path| !self.songs.iter().any(|s| s == path))
+        {
+            self.selected_song = None;
+        }
+        if self
+            .browse
+            .last()
+            .is_some_and(|key| self.library.find(key).is_none())
+        {
+            self.browse.clear();
+        }
+        self.covers.clear();
+    }
+
+    // Replaces what is playing with these songs. When `start` is None and
+    // shuffle is on, picks a random first track.
+    fn play_songs(&mut self, songs: Vec<String>, start: Option<usize>) {
+        let fresh = self.new_queue();
         let path = {
             let mut queue = self.queue.lock().unwrap();
-            *queue = Queue::new();
+            *queue = fresh;
             queue.add(songs);
-            queue.select(start)
+            match start {
+                Some(index) => queue.select(index),
+                None if self.shuffle => queue.start_shuffled(),
+                None => queue.select(0),
+            }
         };
         self.load(path);
     }
@@ -321,8 +479,7 @@ impl RoiApp {
             let start = self
                 .selected_song
                 .as_ref()
-                .and_then(|path| songs.iter().position(|s| s == path))
-                .unwrap_or(0);
+                .and_then(|path| songs.iter().position(|s| s == path));
             self.play_songs(songs, start);
             return;
         }
@@ -341,155 +498,288 @@ impl RoiApp {
     fn player_bar(&mut self, ui: &mut egui::Ui, playing: Option<&str>) {
         let is_playing = playing.is_some() && !self.paused && !self.source.is_finished();
 
-        ui.columns(3, |columns| {
-            // ---- Left: cover and song ----
-            columns[0].horizontal(|ui| {
-                let cover_size = egui::vec2(56.0, 56.0);
-                match &self.cover {
-                    Some(texture) => {
-                        ui.add(
-                            egui::Image::new(texture)
-                                .fit_to_exact_size(cover_size)
-                                .corner_radius(6.0),
-                        );
-                    }
-                    None => {
-                        let (rect, _) = ui.allocate_exact_size(cover_size, egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 6.0, theme::HOVER);
-                    }
-                }
+        const MAIN_BUTTON: f32 = 34.0;
+        const SIDE_BUTTON: f32 = 28.0;
+        const BAR_HEIGHT: f32 = 56.0;
+        const TIME_WIDTH: f32 = 36.0;
 
-                ui.vertical(|ui| {
-                    ui.add_space(4.0);
-                    match playing {
-                        Some(path) => {
-                            let name = self.song_name(path);
-                            ui.label(egui::RichText::new(name).strong());
-                            let info = self.info.get(path);
-                            let detail = match (
-                                info.and_then(|i| i.artist.as_ref()),
-                                info.and_then(|i| i.album.as_ref()),
-                            ) {
-                                (Some(artist), Some(album)) => format!("{artist} - {album}"),
-                                (Some(artist), None) => artist.clone(),
-                                (None, Some(album)) => album.clone(),
-                                (None, None) => String::new(),
-                            };
-                            ui.label(
-                                egui::RichText::new(detail)
-                                    .color(theme::TEXT_MUTED)
-                                    .size(12.5),
+        let total_width = ui.available_width();
+        let gap = 16.0;
+        let center_width = (total_width * 0.44).clamp(260.0, 680.0).min(total_width);
+        let side_width = ((total_width - center_width - gap * 2.0) / 2.0).max(0.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            // ---- Left: cover and song ----
+            place_box(
+                ui,
+                egui::vec2(side_width, BAR_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let cover_size = egui::vec2(56.0, 56.0);
+                    match &self.cover {
+                        Some(texture) => {
+                            ui.add(
+                                egui::Image::new(texture)
+                                    .fit_to_exact_size(cover_size)
+                                    .corner_radius(6.0),
                             );
                         }
                         None => {
-                            ui.label(
-                                egui::RichText::new("Nothing playing").color(theme::TEXT_MUTED),
-                            );
+                            let (rect, _) =
+                                ui.allocate_exact_size(cover_size, egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 6.0, theme::HOVER);
                         }
                     }
-                    if !self.error.is_empty() {
-                        ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
-                    }
-                });
-            });
 
-            // ---- Middle: controls and progress ----
-            columns[1].vertical(|ui| {
-                ui.horizontal(|ui| {
-                    // Reserve the height of the tallest button first,
-                    // or the small ones sit too high
-                    ui.set_min_height(44.0);
-                    // Centered: the three buttons are 32 + 44 + 32 wide, plus gaps
-                    let buttons_width = 32.0 + 44.0 + 32.0 + 2.0 * ui.spacing().item_spacing.x;
-                    ui.add_space(((ui.available_width() - buttons_width) / 2.0).max(0.0));
-
-                    if widgets::icon_button(ui, Icon::Previous, 32.0, false).clicked() {
-                        let path = self.queue.lock().unwrap().previous();
-                        self.load(path);
-                    }
-                    let main_icon = if is_playing { Icon::Pause } else { Icon::Play };
-                    if widgets::icon_button(ui, main_icon, 44.0, true).clicked() {
-                        if is_playing {
-                            self.source.pause();
-                            self.paused = true;
-                        } else {
-                            self.play();
-                        }
-                    }
-                    if widgets::icon_button(ui, Icon::Next, 32.0, false).clicked() {
-                        let path = self.queue.lock().unwrap().next();
-                        self.load(path);
-                    }
-                });
-
-                // Progress
-                let position = self.source.position().as_secs_f32();
-                let duration = self.source.duration().map(|d| d.as_secs_f32());
-
-                ui.horizontal(|ui| {
-                    let shown = self.seeking.unwrap_or(position);
-                    let small = |text: String| {
-                        egui::RichText::new(text)
-                            .color(theme::TEXT_MUTED)
-                            .size(12.0)
-                    };
-
-                    ui.label(small(format_time(shown)));
-                    let width = (ui.available_width() - 48.0).max(50.0);
-                    let (response, moved) = widgets::thin_bar(
-                        ui,
-                        shown,
-                        duration.unwrap_or(1.0),
-                        width,
-                        duration.is_some(),
-                    );
-                    if moved.is_some() {
-                        self.seeking = moved;
-                    }
-                    // Seek once the user lets go (or after a plain click)
-                    if let Some(target) = self.seeking {
-                        if !response.dragged() {
-                            self.seeking = None;
-                            if let Err(e) = self.source.seek(Duration::from_secs_f32(target)) {
-                                self.error = e.to_string();
+                    ui.vertical(|ui| {
+                        match playing {
+                            Some(path) => {
+                                let name = self.song_name(path);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(name).strong()).truncate(),
+                                );
+                                let info = self.info.get(path);
+                                let detail = match (
+                                    info.and_then(|i| i.artist.as_ref()),
+                                    info.and_then(|i| i.album.as_ref()),
+                                ) {
+                                    (Some(artist), Some(album)) => format!("{artist} - {album}"),
+                                    (Some(artist), None) => artist.clone(),
+                                    (None, Some(album)) => album.clone(),
+                                    (None, None) => String::new(),
+                                };
+                                if !detail.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(detail)
+                                                .color(theme::TEXT_MUTED)
+                                                .size(12.5),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            }
+                            None => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Nothing playing")
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
                             }
                         }
-                    }
-                    ui.label(small(duration.map_or("--:--".to_string(), format_time)));
-                });
-            });
+                        if !self.error.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.error)
+                                        .color(egui::Color32::LIGHT_RED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                },
+            );
+
+            // ---- Middle: controls and progress (dead-center of the bar) ----
+            place_box(
+                ui,
+                egui::vec2(center_width, BAR_HEIGHT),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    // `thin_bar` already has 7 px of hitbox padding above its line,
+                    // so 1 px row spacing keeps the buttons snug above the bar
+                    ui.spacing_mut().item_spacing.y = 1.0;
+
+                    let btn_gap = 12.0;
+                    let buttons_width = SIDE_BUTTON * 4.0 + MAIN_BUTTON + 4.0 * btn_gap;
+                    place_box(
+                        ui,
+                        egui::vec2(buttons_width, MAIN_BUTTON),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = btn_gap;
+                            if widgets::toggle_icon_button(
+                                ui,
+                                Icon::Shuffle,
+                                SIDE_BUTTON,
+                                self.shuffle,
+                            )
+                            .on_hover_text(if self.shuffle {
+                                "Shuffle: On"
+                            } else {
+                                "Shuffle: Off"
+                            })
+                            .clicked()
+                            {
+                                self.shuffle = !self.shuffle;
+                                self.queue.lock().unwrap().set_shuffle(self.shuffle);
+                            }
+                            if widgets::icon_button(ui, Icon::Previous, SIDE_BUTTON, false)
+                                .clicked()
+                            {
+                                let path = self.queue.lock().unwrap().previous();
+                                self.load(path);
+                            }
+                            let main_icon = if is_playing { Icon::Pause } else { Icon::Play };
+                            if widgets::icon_button(ui, main_icon, MAIN_BUTTON, true).clicked() {
+                                if is_playing {
+                                    self.source.pause();
+                                    self.paused = true;
+                                } else {
+                                    self.play();
+                                }
+                            }
+                            if widgets::icon_button(ui, Icon::Next, SIDE_BUTTON, false).clicked() {
+                                let path = self.queue.lock().unwrap().next();
+                                self.load(path);
+                            }
+                            let (repeat_icon, repeat_tip) = match self.repeat {
+                                RepeatMode::Off => (Icon::Repeat, "Repeat: Off"),
+                                RepeatMode::All => (Icon::Repeat, "Repeat: All"),
+                                RepeatMode::One => (Icon::RepeatOne, "Repeat: One"),
+                            };
+                            if widgets::toggle_icon_button(
+                                ui,
+                                repeat_icon,
+                                SIDE_BUTTON,
+                                self.repeat != RepeatMode::Off,
+                            )
+                            .on_hover_text(repeat_tip)
+                            .clicked()
+                            {
+                                self.repeat = self.repeat.next();
+                                self.queue.lock().unwrap().set_repeat(self.repeat);
+                            }
+                        },
+                    );
+
+                    // Progress: symmetric time boxes keep the bar centered under the buttons
+                    let position = self.source.position().as_secs_f32();
+                    let duration = self.source.duration().map(|d| d.as_secs_f32());
+
+                    place_box(
+                        ui,
+                        egui::vec2(center_width, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let shown = self.seeking.unwrap_or(position);
+                            let small = |text: String| {
+                                egui::RichText::new(text)
+                                    .color(theme::TEXT_MUTED)
+                                    .size(12.0)
+                            };
+                            let spacing = ui.spacing().item_spacing.x;
+                            let bar_width = (center_width - 2.0 * (TIME_WIDTH + spacing)).max(50.0);
+
+                            place_box(
+                                ui,
+                                egui::vec2(TIME_WIDTH, 18.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(small(format_time(shown)));
+                                },
+                            );
+
+                            let (response, moved) = widgets::thin_bar(
+                                ui,
+                                shown,
+                                duration.unwrap_or(1.0),
+                                bar_width,
+                                duration.is_some(),
+                            );
+                            if moved.is_some() {
+                                self.seeking = moved;
+                            }
+                            // Seek once the user lets go (or after a plain click)
+                            if let Some(target) = self.seeking {
+                                if !response.dragged() {
+                                    self.seeking = None;
+                                    if let Err(e) = self.source.seek(Duration::from_secs_f32(target))
+                                    {
+                                        self.error = e.to_string();
+                                    }
+                                }
+                            }
+
+                            place_box(
+                                ui,
+                                egui::vec2(TIME_WIDTH, 18.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(small(
+                                        duration.map_or("--:--".to_string(), format_time),
+                                    ));
+                                },
+                            );
+                        },
+                    );
+                },
+            );
 
             // ---- Right: volume ----
-            columns[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (_, moved) = widgets::thin_bar(ui, self.volume, 1.0, 110.0, true);
-                if let Some(volume) = moved {
-                    self.volume = volume;
-                    self.source.set_volume(volume);
-                }
-                ui.label(
-                    egui::RichText::new("Volume")
-                        .color(theme::TEXT_MUTED)
-                        .size(12.5),
-                );
-            });
+            place_box(
+                ui,
+                egui::vec2(side_width, BAR_HEIGHT),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (_, moved) = widgets::thin_bar(ui, self.volume, 1.0, 110.0, true);
+                    if let Some(volume) = moved {
+                        self.volume = volume;
+                        self.source.set_volume(volume);
+                    }
+                    ui.label(
+                        egui::RichText::new("Volume")
+                            .color(theme::TEXT_MUTED)
+                            .size(12.5),
+                    );
+                },
+            );
         });
     }
 
     fn library_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if widgets::button(ui, "Add folder", ButtonStyle::Flat).clicked() {
                 self.add_folder();
             }
             if widgets::button(ui, "Add files", ButtonStyle::Flat).clicked() {
                 self.add_files();
             }
+            if !self.scanning && (!self.songs.is_empty() || !self.roots.is_empty()) {
+                if widgets::button(ui, "Rescan", ButtonStyle::Flat).clicked() {
+                    self.rescan();
+                }
+            }
+            if !self.scanning && !self.songs.is_empty() && !self.confirm_clear {
+                if widgets::button(ui, "Clear", ButtonStyle::Flat).clicked() {
+                    self.confirm_clear = true;
+                }
+            }
         });
+
+        if self.confirm_clear {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Clear library?").color(theme::TEXT_MUTED));
+                if widgets::button(ui, "Yes", ButtonStyle::Flat).clicked() {
+                    self.clear_library();
+                }
+                if widgets::button(ui, "Cancel", ButtonStyle::Flat).clicked() {
+                    self.confirm_clear = false;
+                }
+            });
+        }
 
         if self.scanning {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Searching the folder...");
+                ui.label("Scanning library...");
             });
         }
         if self.tags_total > 0 {
@@ -567,6 +857,7 @@ impl RoiApp {
         let mut open = None; // an album was clicked
         let mut enter = None; // a group was clicked
         let mut play = None; // an album was double clicked
+        let mut remove = None; // a folder or album was removed via right-click
 
         ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
         egui::ScrollArea::vertical()
@@ -615,6 +906,25 @@ impl RoiApp {
                             if is_album && response.double_clicked() {
                                 play = Some(folder.songs.clone());
                             }
+                            response.context_menu(|ui| {
+                                if is_album {
+                                    if ui.button("Play").clicked() {
+                                        play = Some(folder.songs.clone());
+                                        ui.close();
+                                    }
+                                } else if ui.button("Open").clicked() {
+                                    enter = Some(folder.key.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Remove from library").clicked() {
+                                    remove = Some(if entry.loose {
+                                        folder.songs.clone()
+                                    } else {
+                                        folder.all_songs()
+                                    });
+                                    ui.close();
+                                }
+                            });
                         }
                     });
                 }
@@ -627,7 +937,10 @@ impl RoiApp {
             self.open_album = Some(key);
         }
         if let Some(songs) = play {
-            self.play_songs(songs, 0);
+            self.play_songs(songs, None);
+        }
+        if let Some(paths) = remove {
+            self.remove_songs(&paths);
         }
     }
 
@@ -659,15 +972,16 @@ impl RoiApp {
                 );
                 ui.add_space(10.0);
                 if widgets::button(ui, "Play", ButtonStyle::Accent).clicked() {
-                    self.play_songs(songs.clone(), 0);
+                    self.play_songs(songs.clone(), None);
                 }
             });
         });
         ui.add_space(14.0);
 
-        // Click selects, double click plays
+        // Click selects, double click plays, right-click removes
         let mut new_selection = None;
         let mut to_play = None;
+        let mut to_remove = None;
 
         // Only the rows that are visible get drawn
         let row_height = ui.spacing().interact_size.y;
@@ -686,6 +1000,16 @@ impl RoiApp {
                     if response.double_clicked() {
                         to_play = Some(index);
                     }
+                    response.context_menu(|ui| {
+                        if ui.button("Play").clicked() {
+                            to_play = Some(index);
+                            ui.close();
+                        }
+                        if ui.button("Remove from library").clicked() {
+                            to_remove = Some(path.clone());
+                            ui.close();
+                        }
+                    });
                 }
             });
 
@@ -693,9 +1017,26 @@ impl RoiApp {
             self.selected_song = new_selection;
         }
         if let Some(index) = to_play {
-            self.play_songs(songs, index);
+            self.play_songs(songs, Some(index));
+        }
+        if let Some(path) = to_remove {
+            self.remove_songs(&[path]);
         }
     }
+}
+
+// Reserves an exact `size` box and lays out `add_contents` inside it,
+// so unused space still keeps neighboring columns aligned.
+fn place_box(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    layout: egui::Layout,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let (_, rect) = ui.allocate_space(size);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    child.set_clip_rect(child.clip_rect().intersect(rect));
+    add_contents(&mut child);
 }
 
 // 75.4 seconds -> "1:15"
@@ -714,8 +1055,11 @@ impl eframe::App for RoiApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let state = SavedState {
             tracks: self.songs.clone(),
+            roots: self.roots.clone(),
             info: self.info.clone(),
             volume: self.volume,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
         };
         eframe::set_value(storage, SAVE_KEY, &state);
     }
@@ -736,7 +1080,14 @@ impl eframe::App for RoiApp {
                         self.add_songs(paths);
                     }
                 }
-                Message::Tags(path, info) => {
+                Message::Rescanned(paths) => {
+                    self.scanning = false;
+                    self.apply_rescan(paths);
+                }
+                Message::Tags(generation, path, info) => {
+                    if generation != self.tags_generation {
+                        continue;
+                    }
                     self.info.insert(path, info);
                     self.tags_done += 1;
                     if self.tags_done >= self.tags_total {
@@ -771,7 +1122,11 @@ impl eframe::App for RoiApp {
         };
 
         egui::Panel::bottom("player_bar")
-            .frame(frame(theme::GLASS_BAR, 16))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::GLASS_BAR)
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
             .show(ui, |ui| {
                 self.player_bar(ui, playing.as_deref());
             });
@@ -786,5 +1141,75 @@ impl eframe::App for RoiApp {
             .show(ui, |ui| {
                 self.album_view(ui, playing.as_deref());
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn center_box_stays_centered_in_window_regardless_of_left_content_width() {
+        let ctx = egui::Context::default();
+        for width in [1100.0_f32, 1920.0_f32] {
+            let mut center_x = 0.0;
+            let mut bar_x = 0.0;
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 200.0),
+            ));
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::bottom("test_bar")
+                    .frame(
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(16, 12)),
+                    )
+                    .show(ui, |ui| {
+                        let total_width = ui.available_width();
+                        let gap = 16.0;
+                        let center_width =
+                            (total_width * 0.44).clamp(260.0, 680.0).min(total_width);
+                        let side_width = ((total_width - center_width - gap * 2.0) / 2.0).max(0.0);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            place_box(
+                                ui,
+                                egui::vec2(side_width, 56.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label("Short");
+                                },
+                            );
+                            place_box(
+                                ui,
+                                egui::vec2(center_width, 56.0),
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    center_x = ui.max_rect().center().x;
+                                    let (_, rect) = ui.allocate_space(egui::vec2(
+                                        center_width - 2.0 * (36.0 + 8.0),
+                                        18.0,
+                                    ));
+                                    bar_x = rect.center().x;
+                                },
+                            );
+                            place_box(
+                                ui,
+                                egui::vec2(side_width, 56.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label("Volume");
+                                },
+                            );
+                        });
+                    });
+            });
+            output.textures_delta.clear();
+
+            assert!((center_x - width / 2.0).abs() < 1.0, "center_x={center_x}, width={width}");
+            assert!((bar_x - width / 2.0).abs() < 1.0, "bar_x={bar_x}, width={width}");
+        }
     }
 }

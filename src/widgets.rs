@@ -11,11 +11,30 @@ pub enum Icon {
     Next,
     Play,
     Pause,
+    Shuffle,
+    Repeat,
+    RepeatOne,
 }
 
 // A button with an icon drawn from simple shapes (no icon font needed).
 // With `filled` it is a white circle, like Tidal's play button.
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, filled: bool) -> Response {
+    draw_icon_button(ui, icon, size, filled, false)
+}
+
+// A toggleable icon button (e.g. Shuffle / Repeat): highlights in the accent
+// color with a small indicator dot underneath while active.
+pub fn toggle_icon_button(ui: &mut Ui, icon: Icon, size: f32, active: bool) -> Response {
+    draw_icon_button(ui, icon, size, false, active)
+}
+
+fn draw_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    size: f32,
+    filled: bool,
+    active: bool,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -23,18 +42,31 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, filled: bool) -> Response
         let hover = ui
             .ctx()
             .animate_bool_with_time(response.id, response.hovered(), 0.15);
+        let active_anim = ui
+            .ctx()
+            .animate_bool_with_time(response.id.with("active"), active, 0.18);
         let center = rect.center();
+        let accent = theme::accent(ui.ctx());
 
         let color = if filled {
-            let circle = Color32::WHITE.lerp_to_gamma(theme::accent(ui.ctx()), hover);
+            let circle = Color32::WHITE.lerp_to_gamma(accent, hover);
             ui.painter().circle_filled(center, size / 2.0, circle);
             Color32::BLACK
         } else {
-            theme::TEXT_MUTED.lerp_to_gamma(Color32::WHITE, hover)
+            let base = theme::TEXT_MUTED.lerp_to_gamma(accent, active_anim);
+            base.lerp_to_gamma(Color32::WHITE, hover * (1.0 - active_anim * 0.75))
         };
 
         let half = size * if filled { 0.21 } else { 0.28 }; // half the icon's size
         paint_icon(ui.painter(), icon, center, half, color);
+
+        if !filled && active_anim > 0.0 {
+            ui.painter().circle_filled(
+                Pos2::new(center.x, rect.bottom() - 2.0),
+                1.6,
+                accent.gamma_multiply(active_anim),
+            );
+        }
     }
 
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -49,6 +81,7 @@ fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, s: f32, color: Color
             color,
         )
     };
+    let line_stroke = Stroke::new((s * 0.22).max(1.5), color);
 
     match icon {
         Icon::Play => {
@@ -78,6 +111,84 @@ fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, s: f32, color: Color
                 Pos2::new(c.x - s * 0.6, c.y),
             ]));
             painter.add(bar(Pos2::new(c.x - s * 0.9, c.y), s * 0.3));
+        }
+        Icon::Shuffle => {
+            let y = s * 0.6;
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(c.x - s, c.y - y),
+                    Pos2::new(c.x - s * 0.35, c.y - y),
+                    Pos2::new(c.x + s * 0.35, c.y + y),
+                    Pos2::new(c.x + s * 0.72, c.y + y),
+                ],
+                line_stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(c.x - s, c.y + y),
+                    Pos2::new(c.x - s * 0.35, c.y + y),
+                    Pos2::new(c.x + s * 0.35, c.y - y),
+                    Pos2::new(c.x + s * 0.72, c.y - y),
+                ],
+                line_stroke,
+            ));
+            for sign in [-1.0_f32, 1.0] {
+                let tip_y = c.y + sign * y;
+                painter.add(triangle([
+                    Pos2::new(c.x + s, tip_y),
+                    Pos2::new(c.x + s * 0.56, tip_y - s * 0.32),
+                    Pos2::new(c.x + s * 0.56, tip_y + s * 0.32),
+                ]));
+            }
+        }
+        Icon::Repeat | Icon::RepeatOne => {
+            let w = s * 0.92;
+            let h = s * 0.62;
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(c.x - w, c.y - h * 0.1),
+                    Pos2::new(c.x - w, c.y - h),
+                    Pos2::new(c.x + w * 0.65, c.y - h),
+                ],
+                line_stroke,
+            ));
+            painter.add(triangle([
+                Pos2::new(c.x + w, c.y - h),
+                Pos2::new(c.x + w - s * 0.42, c.y - h - s * 0.32),
+                Pos2::new(c.x + w - s * 0.42, c.y - h + s * 0.32),
+            ]));
+
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(c.x + w, c.y + h * 0.1),
+                    Pos2::new(c.x + w, c.y + h),
+                    Pos2::new(c.x - w * 0.65, c.y + h),
+                ],
+                line_stroke,
+            ));
+            painter.add(triangle([
+                Pos2::new(c.x - w, c.y + h),
+                Pos2::new(c.x - w + s * 0.42, c.y + h - s * 0.32),
+                Pos2::new(c.x - w + s * 0.42, c.y + h + s * 0.32),
+            ]));
+
+            if matches!(icon, Icon::RepeatOne) {
+                let one_stroke = Stroke::new((s * 0.2).max(1.4), color);
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + s * 0.04, c.y - s * 0.36),
+                        Pos2::new(c.x + s * 0.04, c.y + s * 0.36),
+                    ],
+                    one_stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x - s * 0.18, c.y - s * 0.16),
+                        Pos2::new(c.x + s * 0.04, c.y - s * 0.36),
+                    ],
+                    one_stroke,
+                );
+            }
         }
     }
 }
@@ -193,9 +304,32 @@ fn distance_to_edge(origin: Pos2, direction: Vec2, outline: &[Pos2]) -> f32 {
     if best == f32::MAX { 0.0 } else { best }
 }
 
+// Intersections between segment `p -> q` and the circle `(origin, radius)`.
+// Returns parameters `t` strictly inside `(0, 1)` along the segment.
+fn segment_circle_intersections(p: Pos2, q: Pos2, origin: Pos2, radius: f32) -> [Option<f32>; 2] {
+    let d = q - p;
+    let f = p - origin;
+    let a = d.length_sq();
+    if a < 1e-6 {
+        return [None, None];
+    }
+    let b = 2.0 * f.dot(d);
+    let c = f.length_sq() - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc <= 0.0 {
+        return [None, None];
+    }
+    let sqrt_disc = disc.sqrt();
+    let t1 = (-b - sqrt_disc) / (2.0 * a);
+    let t2 = (-b + sqrt_disc) / (2.0 * a);
+    let keep = |t: f32| (t > 1e-4 && t < 1.0 - 1e-4).then_some(t);
+    [keep(t1), keep(t2)]
+}
+
 // A circle with a fading edge, cut to the rounded rectangle.
-// Built from triangles: rays go out from the click point, and each
-// ray has a color at two distances (where it starts to fade, and the end).
+// Built from triangles: rays go out from the click point through evenly
+// spaced angles PLUS every outline corner and circle-edge intersection, so
+// wide thin widgets (like song rows) never get diagonal triangle wedges.
 fn paint_wave(
     painter: &egui::Painter,
     rect: Rect,
@@ -204,11 +338,17 @@ fn paint_wave(
     radius: f32,
     color: Color32,
 ) {
-    if radius < 1.0 {
+    if radius < 1.0 || rect.width() <= 0.5 || rect.height() <= 0.5 {
         return;
     }
     const RAYS: usize = 72;
-    let origin = rect.clamp(origin);
+    let tau = std::f32::consts::TAU;
+    let safe_rect = if rect.width() > 1.0 && rect.height() > 1.0 {
+        rect.shrink(0.1)
+    } else {
+        rect
+    };
+    let origin = safe_rect.clamp(origin);
     let outline = outline(rect, corner);
     let soft = radius.min(SOFT_EDGE);
     let inner = radius - soft;
@@ -220,17 +360,40 @@ fn paint_wave(
         }
     };
 
+    let mut angles = Vec::with_capacity(RAYS + outline.len() * 3);
+    for i in 0..RAYS {
+        angles.push(i as f32 / RAYS as f32 * tau);
+    }
+    for i in 0..outline.len() {
+        let p = outline[i];
+        let q = outline[(i + 1) % outline.len()];
+        if (p - origin).length_sq() > 1e-4 {
+            angles.push((p - origin).angle().rem_euclid(tau));
+        }
+        for r in [inner, radius] {
+            if r > 1.0 {
+                for t in segment_circle_intersections(p, q, origin, r).into_iter().flatten() {
+                    let hit = p + (q - p) * t;
+                    angles.push((hit - origin).angle().rem_euclid(tau));
+                }
+            }
+        }
+    }
+    angles.sort_by(f32::total_cmp);
+    angles.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
     let mut mesh = Mesh::default();
     mesh.colored_vertex(origin, color); // vertex 0: the click point
-    for i in 0..RAYS {
-        let direction = Vec2::angled(i as f32 / RAYS as f32 * std::f32::consts::TAU);
+    for &angle in &angles {
+        let direction = Vec2::angled(angle);
         let edge = distance_to_edge(origin, direction, &outline);
         let (a, b) = (inner.min(edge), radius.min(edge));
         mesh.colored_vertex(origin + direction * a, color.gamma_multiply(strength(a)));
         mesh.colored_vertex(origin + direction * b, color.gamma_multiply(strength(b)));
     }
-    for i in 0..RAYS {
-        let next = (i + 1) % RAYS;
+    let count = angles.len();
+    for i in 0..count {
+        let next = (i + 1) % count;
         let (inner_a, outer_a) = (1 + i as u32 * 2, 2 + i as u32 * 2);
         let (inner_b, outer_b) = (1 + next as u32 * 2, 2 + next as u32 * 2);
         mesh.add_triangle(0, inner_a, inner_b);
@@ -543,6 +706,9 @@ mod tests {
             input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0)));
             input.time = Some(frame as f64 * 0.1);
             let mut output = ctx.run_ui(input, |ui| {
+                toggle_icon_button(ui, Icon::Shuffle, 28.0, frame == 1);
+                toggle_icon_button(ui, Icon::Repeat, 28.0, frame == 1);
+                toggle_icon_button(ui, Icon::RepeatOne, 28.0, true);
                 tile(
                     ui,
                     140.0,
@@ -562,8 +728,29 @@ mod tests {
                     40.0,
                     Color32::WHITE,
                 );
+                let row_rect = Rect::from_min_size(Pos2::new(10.0, 240.0), Vec2::new(600.0, 28.0));
+                paint_wave(
+                    ui.painter(),
+                    row_rect,
+                    3.0,
+                    Pos2::new(50.0, 254.0),
+                    300.0,
+                    Color32::WHITE,
+                );
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn segment_circle_intersections_finds_both_crossings_on_row_edge() {
+        let hits = segment_circle_intersections(
+            Pos2::new(0.0, 0.0),
+            Pos2::new(600.0, 0.0),
+            Pos2::new(200.0, 14.0),
+            100.0,
+        );
+        assert!(hits[0].is_some());
+        assert!(hits[1].is_some());
     }
 }

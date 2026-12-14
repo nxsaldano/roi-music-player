@@ -13,8 +13,8 @@ pub fn advance_if_finished(source: &dyn MusicSource, queue: &Mutex<Queue>) {
         return;
     }
 
-    // At the end of the queue `next()` returns None and nothing happens
-    if let Some(path) = queue.next() {
+    // At the end of the queue `auto_next()` returns None and nothing happens
+    if let Some(path) = queue.auto_next() {
         // If this file can't be loaded, the queue has still moved on,
         // so the next call will try the song after it
         let _ = source.load(&path);
@@ -58,6 +58,9 @@ mod tests {
         }
         fn play(&self) {}
         fn pause(&self) {}
+        fn stop(&self) {
+            *self.finished.lock().unwrap() = true;
+        }
         fn set_volume(&self, _volume: f32) {}
         fn is_finished(&self) -> bool {
             *self.finished.lock().unwrap()
@@ -134,5 +137,35 @@ mod tests {
         advance_if_finished(&source, &queue); // moves on to c.mp3
         assert_eq!(source.loaded(), vec!["bad.mp3", "c.mp3"]);
         assert_eq!(queue.lock().unwrap().current(), Some(2));
+    }
+
+    #[test]
+    fn repeat_all_wraps_back_to_the_first_song() {
+        let source = FakeSource::new(true);
+        let queue = queue_of(&["a.mp3", "b.mp3"]);
+        {
+            let mut q = queue.lock().unwrap();
+            q.set_repeat(crate::queue::RepeatMode::All);
+            q.select(1);
+        }
+
+        advance_if_finished(&source, &queue);
+        assert_eq!(source.loaded(), vec!["a.mp3"]);
+        assert_eq!(queue.lock().unwrap().current(), Some(0));
+    }
+
+    #[test]
+    fn repeat_one_replays_the_current_song() {
+        let source = FakeSource::new(true);
+        let queue = queue_of(&["a.mp3", "b.mp3"]);
+        {
+            let mut q = queue.lock().unwrap();
+            q.set_repeat(crate::queue::RepeatMode::One);
+            q.select(0);
+        }
+
+        advance_if_finished(&source, &queue);
+        assert_eq!(source.loaded(), vec!["a.mp3"]);
+        assert_eq!(queue.lock().unwrap().current(), Some(0));
     }
 }
